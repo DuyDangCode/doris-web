@@ -677,8 +677,10 @@ export default function DashboardClient() {
                     </button>
                   </div>
                   <p className="text-xs text-slate-500">
-                    Khi mất điện, DORIS Station chuyển sang pin 4×18650 và đèn pin
-                    DORIS Lamp tự động bật sáng mạnh.
+                    Station dùng nguồn 5V trực tiếp (không lắp UPS); chế độ giả
+                    lập trên Web vẫn mô phỏng kịch bản mất điện, còn đèn pin rời
+                    DORIS Lamp (pin + mạch tăng áp + LED trắng) đảm nhiệm chiếu
+                    sáng dự phòng.
                   </p>
                 </div>
               )}
@@ -775,20 +777,20 @@ export default function DashboardClient() {
               <div className="mt-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
                 <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-800">
                   <Activity className="h-3.5 w-3.5 text-sky-600" /> Trạng thái
-                  AI Local &amp; Pin
+                  AI Local &amp; Nguồn
                 </div>
                 <div className="grid grid-cols-2 gap-y-1 text-slate-500">
                   <span>Xác suất ngập AI:</span>
                   <span className="text-right font-mono font-medium text-sky-700">
                     {Math.round((tel?.ai_flood_prob ?? 0) * 100)}%
                   </span>
-                  <span>Pin dự phòng:</span>
+                  <span>Nguồn trạm:</span>
                   <span className="text-right font-mono font-medium text-emerald-700">
-                    {tel?.battery_pct ?? 94}%
+                    {tel?.power_outage ? "Mất điện (giả lập)" : "5V trực tiếp"}
                   </span>
                   <span>Đèn pin rời:</span>
                   <span className="text-right font-medium text-slate-800">
-                    {tel?.lamp_docked === false ? "Đang sáng rời" : "Đang sạc"}
+                    {tel?.lamp_docked === false ? "Đang bật rời" : "Gắn trên trạm"}
                   </span>
                 </div>
               </div>

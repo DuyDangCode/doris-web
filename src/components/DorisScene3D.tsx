@@ -385,17 +385,11 @@ export default function DorisScene3D({
     const stationLight = new THREE.PointLight(0xfbbf24, 1.8, 4.5);
     stationLight.position.set(-0.08, 0.15, 0.35);
 
-    const floorSpotLight = new THREE.SpotLight(0xffffff, 0, 5, Math.PI / 4, 0.5);
-    floorSpotLight.position.set(0, -0.2, 0.2);
-    floorSpotLight.target.position.set(0, -1.6, 1.2);
-    stationGroup.add(floorSpotLight.target);
-
     stationGroup.add(
       stationBase,
       stationTube,
       lampMesh,
-      stationLight,
-      floorSpotLight
+      stationLight
     );
     tagPart(stationGroup, "station");
     scene.add(stationGroup);
@@ -520,7 +514,6 @@ export default function DorisScene3D({
         tubeMat.emissiveIntensity = blink;
         stationLight.color.setHex(0xffffff);
         stationLight.intensity = blink * 1.4;
-        floorSpotLight.intensity = 0;
       } else if (p.alertLevel === 3) {
         const flash = Math.sin(t * 10) > 0 ? 1.8 : 0.2;
         tubeMat.color.setHex(0xfca5a5);
@@ -528,14 +521,12 @@ export default function DorisScene3D({
         tubeMat.emissiveIntensity = flash;
         stationLight.color.setHex(0xef4444);
         stationLight.intensity = flash * 1.8;
-        floorSpotLight.intensity = 4.0;
       } else if (p.alertLevel === 2) {
         tubeMat.color.setHex(0xfdba74);
         tubeMat.emissive.setHex(0xff762e);
         tubeMat.emissiveIntensity = 1.2;
         stationLight.color.setHex(0xff762e);
         stationLight.intensity = 1.8;
-        floorSpotLight.intensity = 0;
       } else if (p.alertLevel === 1) {
         const breathe = 0.6 + 0.5 * Math.sin(t * 2.2);
         tubeMat.color.setHex(0x7dd3fc);
@@ -543,14 +534,12 @@ export default function DorisScene3D({
         tubeMat.emissiveIntensity = breathe;
         stationLight.color.setHex(0x45dde5);
         stationLight.intensity = breathe * 1.5;
-        floorSpotLight.intensity = 0;
       } else {
         tubeMat.color.setHex(0xfde68a);
         tubeMat.emissive.setHex(0xf59e0b);
         tubeMat.emissiveIntensity = 0.85;
         stationLight.color.setHex(0xfbbf24);
         stationLight.intensity = 1.4;
-        floorSpotLight.intensity = 0;
       }
 
       // DORIS Lamp detached / lit on power outage or level 3

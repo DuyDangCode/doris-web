@@ -74,7 +74,7 @@ export function evaluateDorisState(input: EvaluateInput): DeviceTelemetry {
     reason = "Lỗi cảm biến — Trắng nháy chậm (không báo an toàn)";
   } else if (sensorWet && wetDuration >= 600) {
     alertLevel = 3;
-    reason = "Nước dâng (ướt >= 10 phút) — Đỏ nháy + còi hú + rọi sàn";
+    reason = "Nước dâng (ướt >= 10 phút) — Đỏ nháy + còi hú";
   } else if (sensorWet && wetDuration >= 30) {
     if (input.mop_active) {
       alertLevel = aiProb >= 0.65 ? 1 : 0;
