@@ -22,7 +22,6 @@ const drySensor: VirtualSensorData = {
   sensor_wet: false,
   wet_duration_s: 0,
   power_loss: false,
-  sensor_fault: false,
   time_scale: 10,
 };
 
@@ -44,7 +43,6 @@ describe("DORIS Local AI & State Machine", () => {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: false,
       muted: false,
       lamp_docked: true,
@@ -67,7 +65,6 @@ describe("DORIS Local AI & State Machine", () => {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: false,
       muted: false,
       lamp_docked: true,
@@ -92,7 +89,6 @@ describe("DORIS Local AI & State Machine", () => {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: false,
       muted: false,
       lamp_docked: true,
@@ -109,7 +105,6 @@ describe("DORIS Local AI & State Machine", () => {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: true,
       muted: false,
       lamp_docked: true,
@@ -119,7 +114,7 @@ describe("DORIS Local AI & State Machine", () => {
     expect(mop.alert_level).toBe(0);
   });
 
-  it("triggers Level 3 when wet >= 600s and forces unmuted + lamp undocked", () => {
+  it("triggers Level 3 when wet >= 600s and respects muted + forces lamp undocked", () => {
     const res = evaluateDorisState({
       device_id: "test-01",
       environment: heavyEnv,
@@ -132,7 +127,6 @@ describe("DORIS Local AI & State Machine", () => {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: true,
       muted: true,
       lamp_docked: true,
@@ -140,7 +134,7 @@ describe("DORIS Local AI & State Machine", () => {
       uptime_s: 10,
     });
     expect(res.alert_level).toBe(3);
-    expect(res.muted).toBe(false);
+    expect(res.muted).toBe(true);
     expect(res.lamp_docked).toBe(false);
   });
 });

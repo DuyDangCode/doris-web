@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { saveTelemetry } from "@/lib/store";
+import { saveTelemetry, StorageUnavailableError } from "@/lib/store";
 import type { AlertLevel, DeviceTelemetry } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -20,10 +20,16 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  let body: Partial<DeviceTelemetry> & {
+    source?: "hardware" | "virtual-esp32";
+  };
   try {
-    const body = (await req.json()) as Partial<DeviceTelemetry> & {
-      source?: "hardware" | "virtual-esp32";
-    };
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  try {
 
     if (!body.device_id || !isValidAlertLevel(body.alert_level)) {
       return NextResponse.json(
@@ -38,7 +44,6 @@ export async function POST(req: NextRequest) {
       ai_flood_prob: Number(body.ai_flood_prob ?? 0),
       test_mode: Boolean(body.test_mode),
       power_outage: Boolean(body.power_outage),
-      sensor_fault: Boolean(body.sensor_fault),
       mop_active: Boolean(body.mop_active),
       muted: Boolean(body.muted),
       lamp_docked: Boolean(body.lamp_docked ?? true),
@@ -55,7 +60,10 @@ export async function POST(req: NextRequest) {
       ok: true,
       received_at: Date.now(),
     });
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  } catch (err) {
+    if (err instanceof StorageUnavailableError) {
+      return NextResponse.json({ error: "Storage unavailable" }, { status: 503 });
+    }
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

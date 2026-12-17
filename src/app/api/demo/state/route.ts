@@ -4,6 +4,7 @@ import {
   enqueueCommand,
   getDemoState,
   resetDemoState,
+  StorageUnavailableError,
   updateDemoState,
 } from "@/lib/store";
 import { getLiveEnvironment } from "@/lib/weather";
@@ -16,7 +17,15 @@ import type {
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  if (req.nextUrl.searchParams.get("live_only") === "1") {
+    const livePreview = await getLiveEnvironment();
+    return NextResponse.json(
+      { live_preview: livePreview },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
   const [state, livePreview] = await Promise.all([
     getDemoState(),
     getLiveEnvironment(),
@@ -37,20 +46,26 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const body = (await req.json()) as {
-      data_source?: DataSourceMode;
-      demo_env?: Partial<EnvironmentData>;
-      virtual_sensor?: Partial<VirtualSensorData>;
-      preset_id?: string;
-      command?: {
-        action: DeviceCommandAction;
-        duration_min?: number;
-        brightness?: number;
-        volume?: number;
-      };
-      reset?: boolean;
+  let body: {
+    data_source?: DataSourceMode;
+    demo_env?: Partial<EnvironmentData>;
+    virtual_sensor?: Partial<VirtualSensorData>;
+    preset_id?: string;
+    command?: {
+      action: DeviceCommandAction;
+      duration_min?: number;
+      brightness?: number;
+      volume?: number;
     };
+    reset?: boolean;
+  };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  try {
 
     if (body.reset) {
       const fresh = await resetDemoState();
@@ -104,7 +119,10 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json(next);
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  } catch (err) {
+    if (err instanceof StorageUnavailableError) {
+      return NextResponse.json({ error: "Storage unavailable" }, { status: 503 });
+    }
+    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }

@@ -10,7 +10,6 @@ interface DorisScene3DProps {
   tideM: number;
   sensorWet: boolean;
   powerOutage: boolean;
-  sensorFault: boolean;
   alertLevel: AlertLevel;
   lampDocked: boolean;
   selectedPart: Selectable3DPart;
@@ -30,7 +29,6 @@ export default function DorisScene3D({
   tideM,
   sensorWet,
   powerOutage,
-  sensorFault,
   alertLevel,
   lampDocked,
   selectedPart,
@@ -44,7 +42,6 @@ export default function DorisScene3D({
     tideM,
     sensorWet,
     powerOutage,
-    sensorFault,
     alertLevel,
     lampDocked,
     selectedPart,
@@ -56,7 +53,6 @@ export default function DorisScene3D({
       tideM,
       sensorWet,
       powerOutage,
-      sensorFault,
       alertLevel,
       lampDocked,
       selectedPart,
@@ -66,7 +62,6 @@ export default function DorisScene3D({
     tideM,
     sensorWet,
     powerOutage,
-    sensorFault,
     alertLevel,
     lampDocked,
     selectedPart,
@@ -503,18 +498,11 @@ export default function DorisScene3D({
 
       // Sensor LED
       (sensorStatusLed.material as THREE.MeshBasicMaterial).color.setHex(
-        p.sensorFault ? 0xf8fafc : p.sensorWet ? 0xf97316 : 0x22c55e
+        p.sensorWet ? 0xf97316 : 0x22c55e
       );
 
-      // Station LED colors by alertLevel / sensorFault
-      if (p.sensorFault) {
-        const blink = Math.sin(t * 2.5) > 0 ? 0.9 : 0.1;
-        tubeMat.color.setHex(0xffffff);
-        tubeMat.emissive.setHex(0xffffff);
-        tubeMat.emissiveIntensity = blink;
-        stationLight.color.setHex(0xffffff);
-        stationLight.intensity = blink * 1.4;
-      } else if (p.alertLevel === 3) {
+      // Station LED colors by alertLevel
+      if (p.alertLevel === 3) {
         const flash = Math.sin(t * 10) > 0 ? 1.8 : 0.2;
         tubeMat.color.setHex(0xfca5a5);
         tubeMat.emissive.setHex(0xef4444);

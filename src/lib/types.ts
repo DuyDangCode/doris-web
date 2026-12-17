@@ -21,7 +21,6 @@ export interface VirtualSensorData {
   sensor_wet: boolean;
   wet_duration_s: number;
   power_loss: boolean;
-  sensor_fault: boolean;
   time_scale: number;
 }
 
@@ -54,7 +53,6 @@ export interface DeviceTelemetry {
   ai_flood_prob: number;
   test_mode: boolean;
   power_outage: boolean;
-  sensor_fault: boolean;
   mop_active: boolean;
   muted: boolean;
   lamp_docked: boolean;

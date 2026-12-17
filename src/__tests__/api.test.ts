@@ -16,6 +16,21 @@ describe("DORIS Next.js API Routes", () => {
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.status).toBe("ok");
+    expect(json.storage).toBe("memory");
+  });
+
+  it("GET /api/health reports redis storage when KV_REST_API_* env vars are set", async () => {
+    process.env.KV_REST_API_URL = "https://example-kv.upstash.io";
+    process.env.KV_REST_API_TOKEN = "kv-token-123";
+    try {
+      const res = await healthGet();
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.storage).toBe("redis");
+    } finally {
+      delete process.env.KV_REST_API_URL;
+      delete process.env.KV_REST_API_TOKEN;
+    }
   });
 
   it("GET /api/device/env hides demo/live flag from ESP32", async () => {
@@ -58,7 +73,9 @@ describe("DORIS Next.js API Routes", () => {
     const telRes = await telemetryPost(telReq);
     expect(telRes.status).toBe(200);
 
-    const stateRes = await demoGet();
+    const stateRes = await demoGet(
+      new NextRequest("http://localhost:3000/api/demo/state")
+    );
     const stateJson = await stateRes.json();
     expect(stateJson.telemetry.device_id).toBe("doris-station-01");
     expect(stateJson.telemetry.alert_level).toBe(2);
@@ -139,5 +156,172 @@ describe("DORIS Next.js API Routes", () => {
       "mop_mode",
       "reset_ai",
     ]);
+  });
+
+  it("isolates demo_env from telemetry in KV Redis and returns 503 on Redis read failure", async () => {
+    const kvUrl = "https://mock-kv.upstash.io";
+    process.env.KV_REST_API_URL = kvUrl;
+    process.env.KV_REST_API_TOKEN = "mock-token";
+    const originalFetch = global.fetch;
+    const kvStore = new Map<string, string>();
+    let failMget = false;
+
+    global.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!url.startsWith(kvUrl)) {
+        return new Response(
+          JSON.stringify({ current: { precipitation: 0 }, hourly: { precipitation: [] } }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const cmd = JSON.parse(String(init?.body ?? "[]")) as unknown[];
+      const op = String(cmd[0]);
+      if (op === "MGET") {
+        if (failMget) {
+          return new Response("Redis error", { status: 500 });
+        }
+        const keys = cmd.slice(1).map(String);
+        return new Response(
+          JSON.stringify({ result: keys.map((k) => kvStore.get(k) ?? null) }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (op === "GET") {
+        return new Response(
+          JSON.stringify({ result: kvStore.get(String(cmd[1])) ?? null }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (op === "SET") {
+        kvStore.set(String(cmd[1]), String(cmd[2]));
+        return new Response(JSON.stringify({ result: "OK" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ result: null }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const cfgRes = await demoPost(
+        new NextRequest("http://localhost:3000/api/demo/state", {
+          method: "POST",
+          body: JSON.stringify({
+            demo_env: { rain_mm_h: 72, rain_forecast_6h_mm: 88 },
+          }),
+        })
+      );
+      expect(cfgRes.status).toBe(200);
+
+      const telRes = await telemetryPost(
+        new NextRequest("http://localhost:3000/api/device/telemetry", {
+          method: "POST",
+          body: JSON.stringify({
+            device_id: "doris-station-01",
+            alert_level: 1,
+            source: "hardware",
+          }),
+        })
+      );
+      expect(telRes.status).toBe(200);
+
+      const stateRes = await demoGet(
+      new NextRequest("http://localhost:3000/api/demo/state")
+    );
+      const stateJson = await stateRes.json();
+      expect(stateJson.demo_env.rain_mm_h).toBe(72);
+      expect(stateJson.demo_env.rain_forecast_6h_mm).toBe(88);
+      expect(stateJson.telemetry.alert_level).toBe(1);
+
+      failMget = true;
+      const errRes = await demoPost(
+        new NextRequest("http://localhost:3000/api/demo/state", {
+          method: "POST",
+          body: JSON.stringify({ demo_env: { rain_mm_h: 10 } }),
+        })
+      );
+      expect(errRes.status).toBe(503);
+      expect(JSON.parse(kvStore.get("doris:config:v2") ?? "{}").demo_env.rain_mm_h).toBe(72);
+    } finally {
+      global.fetch = originalFetch;
+      delete process.env.KV_REST_API_URL;
+      delete process.env.KV_REST_API_TOKEN;
+    }
+  });
+
+  it("GET /api/demo/state?live_only=1 returns live_preview without calling Redis", async () => {
+    const kvUrl = "https://mock-kv.upstash.io";
+    process.env.KV_REST_API_URL = kvUrl;
+    process.env.KV_REST_API_TOKEN = "mock-token";
+    const originalFetch = global.fetch;
+    let redisCalls = 0;
+
+    global.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith(kvUrl)) {
+        redisCalls += 1;
+        return new Response("Should not be called", { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({ current: { precipitation: 1.5 }, hourly: { precipitation: [1, 2] } }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await demoGet(
+        new NextRequest("http://localhost:3000/api/demo/state?live_only=1")
+      );
+      expect(res.status).toBe(200);
+      const json = await res.json();
+      expect(json.live_preview).toBeDefined();
+      expect(redisCalls).toBe(0);
+    } finally {
+      global.fetch = originalFetch;
+      delete process.env.KV_REST_API_URL;
+      delete process.env.KV_REST_API_TOKEN;
+    }
+  });
+
+  it("delivers mute/unmute commands and reflects hardware muted state in GET /api/demo/state", async () => {
+    await demoPost(
+      new NextRequest("http://localhost:3000/api/demo/state", {
+        method: "POST",
+        body: JSON.stringify({ command: { action: "mute" } }),
+      })
+    );
+    await demoPost(
+      new NextRequest("http://localhost:3000/api/demo/state", {
+        method: "POST",
+        body: JSON.stringify({ command: { action: "unmute" } }),
+      })
+    );
+
+    const envRes = await deviceEnvGet(
+      new NextRequest("http://localhost:3000/api/device/env")
+    );
+    const envJson = await envRes.json();
+    expect(envJson.pending_commands.map((c: { action: string }) => c.action)).toEqual([
+      "mute",
+      "unmute",
+    ]);
+
+    await telemetryPost(
+      new NextRequest("http://localhost:3000/api/device/telemetry", {
+        method: "POST",
+        body: JSON.stringify({
+          device_id: "doris-station-01",
+          alert_level: 2,
+          muted: true,
+          source: "hardware",
+        }),
+      })
+    );
+
+    const stateRes = await demoGet(
+      new NextRequest("http://localhost:3000/api/demo/state")
+    );
+    const stateJson = await stateRes.json();
+    expect(stateJson.telemetry.muted).toBe(true);
   });
 });

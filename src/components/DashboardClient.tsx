@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -26,6 +26,7 @@ import type {
   DemoState,
   DeviceEnvResponse,
   EnvironmentData,
+  EventLogItem,
   Selectable3DPart,
   VirtualSensorData,
 } from "@/lib/types";
@@ -61,110 +62,171 @@ const ALERT_BADGE: Record<
   },
 };
 
+function createLocalDefaultState(): ApiDemoStateResponse {
+  return {
+    data_source: "demo",
+    demo_env: {
+      rain_mm_h: 0,
+      rain_forecast_6h_mm: 4,
+      tide_m: 1.15,
+      tide_trend: "falling",
+      timestamp: 0,
+    },
+    virtual_sensor: {
+      sensor_wet: false,
+      wet_duration_s: 0,
+      power_loss: false,
+      time_scale: 10,
+    },
+    pending_commands: [],
+    telemetry: null,
+    event_log: [],
+  };
+}
+
 export default function DashboardClient() {
-  const [state, setState] = useState<ApiDemoStateResponse | null>(null);
+  const [state, setState] = useState<ApiDemoStateResponse>(createLocalDefaultState);
   const [selectedPart, setSelectedPart] = useState<Selectable3DPart>("sky");
   const [virtualEspEnabled, setVirtualEspEnabled] = useState(true);
   const [espTestMode, setEspTestMode] = useState(true);
   const [mopActive, setMopActive] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [lastEnvJson, setLastEnvJson] = useState<DeviceEnvResponse | null>(null);
+  const [pendingHardwareMute, setPendingHardwareMute] = useState<boolean | null>(
+    null
+  );
+  const [virtualLogs, setVirtualLogs] = useState<EventLogItem[]>([]);
   const [activeTab, setActiveTab] = useState<"controls" | "api" | "logs">(
     "controls"
   );
 
+  const mutationSeqRef = useRef(0);
+  const inFlightPostsRef = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingPayloadRef = useRef<Record<string, unknown> | null>(null);
+  const lastVirtualLevelRef = useRef<AlertLevel | null>(null);
+  const muteSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const fetchState = useCallback(async () => {
+    if (debounceTimerRef.current !== null || inFlightPostsRef.current > 0) {
+      return;
+    }
+    const seqBefore = mutationSeqRef.current;
     try {
       const res = await fetch("/api/demo/state", { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as ApiDemoStateResponse;
-      setState(data);
-      if (data.device_online && data.telemetry?.source === "hardware") {
-        setVirtualEspEnabled(false);
+      if (
+        seqBefore !== mutationSeqRef.current ||
+        debounceTimerRef.current !== null ||
+        inFlightPostsRef.current > 0
+      ) {
+        return;
       }
+      setState(data);
     } catch {
       // Ignore transient polling error
     }
   }, []);
 
+  const fetchLivePreviewOnly = useCallback(async () => {
+    try {
+      const res = await fetch("/api/demo/state?live_only=1", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        live_preview?: ApiDemoStateResponse["live_preview"];
+      };
+      if (data.live_preview) {
+        setState((prev) => ({ ...prev, live_preview: data.live_preview }));
+      }
+    } catch {
+      // Ignore transient weather preview error
+    }
+  }, []);
+
   useEffect(() => {
-    fetchState();
-    const timer = setInterval(fetchState, 1500);
-    return () => clearInterval(timer);
-  }, [fetchState]);
+    if (virtualEspEnabled) return;
+    void fetchState();
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchState();
+    }, 2000);
+    const onVisibility = () => {
+      if (!document.hidden) void fetchState();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [fetchState, virtualEspEnabled]);
 
-  // Virtual ESP32 Hardware-in-the-Loop loop
   useEffect(() => {
-    if (!virtualEspEnabled) return;
-
-    let uptime = 100;
-    const tick = async () => {
-      try {
-        const envRes = await fetch("/api/device/env?virtual=1", { cache: "no-store" });
-        if (!envRes.ok) return;
-        const envData = (await envRes.json()) as DeviceEnvResponse;
-        setLastEnvJson(envData);
-
-        let nextMop = mopActive;
-        let nextMuted = muted;
-        let nextTest = espTestMode;
-
-        for (const cmd of envData.pending_commands) {
-          if (cmd.action === "mop_mode") {
-            nextMop = (cmd.duration_min ?? 15) > 0;
-          }
-          if (cmd.action === "mute") nextMuted = true;
-          if (cmd.action === "unmute") nextMuted = false;
-          if (cmd.action === "false_alarm") nextMuted = true;
-          if (cmd.action === "test") nextTest = !nextTest;
-        }
-        if (nextMop !== mopActive) setMopActive(nextMop);
-        if (nextMuted !== muted) setMuted(nextMuted);
-        if (nextTest !== espTestMode) setEspTestMode(nextTest);
-
-        uptime += 2;
-        const telemetry = evaluateDorisState({
-          device_id: "doris-station-virtual",
-          environment: envData.environment,
-          virtual_sensor: envData.virtual_sensor,
-          test_mode: nextTest,
-          real_sensor_wet: false,
-          real_wet_duration_s: 0,
-          real_power_outage: false,
-          real_sensor_fault: false,
-          mop_active: nextMop,
-          muted: nextMuted,
-          lamp_docked: true,
-          battery_pct: 94,
-          uptime_s: uptime,
-        });
-
-        await fetch("/api/device/telemetry", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...telemetry, source: "virtual-esp32" }),
-        });
-      } catch {
-        // Ignore transient virtual loop error
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      if (muteSyncTimerRef.current !== null) {
+        clearTimeout(muteSyncTimerRef.current);
       }
     };
+  }, []);
 
-    tick();
-    const id = setInterval(tick, 1800);
-    return () => clearInterval(id);
-  }, [virtualEspEnabled, espTestMode, mopActive, muted]);
-
-  const patchDemoState = async (payload: Record<string, unknown>) => {
-    const res = await fetch("/api/demo/state", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const updated = (await res.json()) as ApiDemoStateResponse;
-      setState((prev) => (prev ? { ...prev, ...updated } : updated));
+  const sendPatch = useCallback(async (payload: Record<string, unknown>) => {
+    const seq = ++mutationSeqRef.current;
+    inFlightPostsRef.current += 1;
+    try {
+      const res = await fetch("/api/demo/state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok && seq === mutationSeqRef.current) {
+        const updated = (await res.json()) as ApiDemoStateResponse;
+        setState((prev) => (prev ? { ...prev, ...updated } : updated));
+      }
+    } finally {
+      inFlightPostsRef.current -= 1;
     }
-  };
+  }, []);
+
+  const schedulePatch = useCallback(
+    (payload: Record<string, unknown>, immediate = false) => {
+      mutationSeqRef.current += 1;
+      pendingPayloadRef.current = {
+        ...(pendingPayloadRef.current ?? {}),
+        ...payload,
+      };
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (immediate) {
+        const body = pendingPayloadRef.current;
+        pendingPayloadRef.current = null;
+        void sendPatch(body);
+        return;
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        const body = pendingPayloadRef.current;
+        pendingPayloadRef.current = null;
+        if (body) void sendPatch(body);
+      }, 180);
+    },
+    [sendPatch]
+  );
+
+  const sendImmediateAction = useCallback(
+    (payload: Record<string, unknown>) => {
+      if (debounceTimerRef.current !== null) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingPayloadRef.current = null;
+      void sendPatch(payload);
+    },
+    [sendPatch]
+  );
 
   const dataSource: DataSourceMode = state?.data_source ?? "demo";
   const activeEnv =
@@ -182,16 +244,20 @@ export default function DashboardClient() {
     sensor_wet: false,
     wet_duration_s: 0,
     power_loss: false,
-    sensor_fault: false,
     time_scale: 10,
   };
 
-  const updateEnv = (patch: Partial<EnvironmentData>) => {
-    const nextEnv = { ...activeEnv, ...patch };
+  const updateEnv = (patch: Partial<EnvironmentData>, immediate = false) => {
+    const nextDemoEnv: EnvironmentData = {
+      ...activeEnv,
+      ...patch,
+      timestamp: Math.floor(Date.now() / 1000),
+    };
     const shouldFlood =
-      nextEnv.tide_m >= 1.72 ||
-      (nextEnv.tide_m >= 1.68 && nextEnv.rain_mm_h >= 55);
-    const shouldRecede = nextEnv.tide_m < 1.65 && nextEnv.rain_mm_h < 50;
+      nextDemoEnv.tide_m >= 1.72 ||
+      (nextDemoEnv.tide_m >= 1.68 && nextDemoEnv.rain_mm_h >= 55);
+    const shouldRecede =
+      nextDemoEnv.tide_m < 1.65 && nextDemoEnv.rain_mm_h < 50;
 
     let nextSensorPatch: Partial<VirtualSensorData> | undefined;
     if (shouldFlood && !vs.sensor_wet) {
@@ -203,41 +269,48 @@ export default function DashboardClient() {
       nextSensorPatch = { sensor_wet: false, wet_duration_s: 0 };
     }
 
-    setState((prev) =>
-      prev
-        ? {
-            ...prev,
-            data_source: "demo",
-            demo_env: { ...prev.demo_env, ...patch },
-            ...(nextSensorPatch
-              ? {
-                  virtual_sensor: {
-                    ...prev.virtual_sensor,
-                    ...nextSensorPatch,
-                  },
-                }
-              : {}),
-          }
-        : prev
-    );
+    const nextVs: VirtualSensorData = nextSensorPatch
+      ? { ...vs, ...nextSensorPatch }
+      : vs;
 
-    patchDemoState({
-      demo_env: patch,
+    setState((prev) => ({
       data_source: "demo",
-      ...(nextSensorPatch ? { virtual_sensor: nextSensorPatch } : {}),
-    });
+      demo_env: nextDemoEnv,
+      virtual_sensor: nextVs,
+      pending_commands: prev?.pending_commands ?? [],
+      telemetry: prev?.telemetry ?? null,
+      event_log: prev?.event_log ?? [],
+      device_online: prev?.device_online,
+      live_preview: prev?.live_preview,
+    }));
+
+    if (!virtualEspEnabled) {
+      schedulePatch(
+        {
+          data_source: "demo",
+          demo_env: nextDemoEnv,
+          ...(nextSensorPatch ? { virtual_sensor: nextVs } : {}),
+        },
+        immediate
+      );
+    }
   };
 
-  const updateSensor = (patch: Partial<VirtualSensorData>) => {
-    setState((prev) =>
-      prev
-        ? {
-            ...prev,
-            virtual_sensor: { ...prev.virtual_sensor, ...patch },
-          }
-        : prev
-    );
-    patchDemoState({ virtual_sensor: patch });
+  const updateSensor = (patch: Partial<VirtualSensorData>, immediate = false) => {
+    const nextVs: VirtualSensorData = { ...vs, ...patch };
+    setState((prev) => ({
+      data_source: prev?.data_source ?? "demo",
+      demo_env: prev?.demo_env ?? activeEnv,
+      virtual_sensor: nextVs,
+      pending_commands: prev?.pending_commands ?? [],
+      telemetry: prev?.telemetry ?? null,
+      event_log: prev?.event_log ?? [],
+      device_online: prev?.device_online,
+      live_preview: prev?.live_preview,
+    }));
+    if (!virtualEspEnabled) {
+      schedulePatch({ virtual_sensor: nextVs }, immediate);
+    }
   };
 
   const computedVirtualTel = useMemo(() => {
@@ -250,7 +323,6 @@ export default function DashboardClient() {
       real_sensor_wet: false,
       real_wet_duration_s: 0,
       real_power_outage: false,
-      real_sensor_fault: false,
       mop_active: mopActive,
       muted,
       lamp_docked: true,
@@ -268,6 +340,43 @@ export default function DashboardClient() {
     state?.telemetry?.uptime_s,
   ]);
 
+  useEffect(() => {
+    if (!virtualEspEnabled || !computedVirtualTel) return;
+    if (lastVirtualLevelRef.current === null) {
+      lastVirtualLevelRef.current = computedVirtualTel.alert_level;
+      return;
+    }
+    if (lastVirtualLevelRef.current !== computedVirtualTel.alert_level) {
+      lastVirtualLevelRef.current = computedVirtualTel.alert_level;
+      setVirtualLogs((prev) =>
+        [
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            alert_level: computedVirtualTel.alert_level,
+            ai_flood_prob: computedVirtualTel.ai_flood_prob,
+            message: `Mức ${computedVirtualTel.alert_level} — ${computedVirtualTel.reason}`,
+            source: "virtual-esp32" as const,
+          },
+          ...prev,
+        ].slice(0, 30)
+      );
+    }
+  }, [virtualEspEnabled, computedVirtualTel]);
+
+  const envPreview = useMemo<DeviceEnvResponse>(
+    () => ({
+      environment: activeEnv,
+      virtual_sensor: vs,
+      pending_commands: state?.pending_commands ?? [],
+    }),
+    [activeEnv, vs, state?.pending_commands]
+  );
+
+  const visibleLogs = virtualEspEnabled
+    ? virtualLogs
+    : (state?.event_log ?? []);
+
   const tel = virtualEspEnabled ? computedVirtualTel : state?.telemetry;
   const currentLevel: AlertLevel = tel?.alert_level ?? 0;
   const badge = ALERT_BADGE[currentLevel];
@@ -276,6 +385,56 @@ export default function DashboardClient() {
   const effectiveTestMode = virtualEspEnabled
     ? espTestMode
     : Boolean(tel?.test_mode);
+  const effectiveMuted = virtualEspEnabled
+    ? muted
+    : (pendingHardwareMute ?? Boolean(tel?.muted));
+
+  useEffect(() => {
+    if (
+      !virtualEspEnabled &&
+      pendingHardwareMute !== null &&
+      tel?.muted === pendingHardwareMute
+    ) {
+      if (muteSyncTimerRef.current !== null) {
+        clearTimeout(muteSyncTimerRef.current);
+        muteSyncTimerRef.current = null;
+      }
+      setPendingHardwareMute(null);
+    }
+  }, [virtualEspEnabled, pendingHardwareMute, tel?.muted]);
+
+  const clearPendingHardwareMute = useCallback(() => {
+    if (muteSyncTimerRef.current !== null) {
+      clearTimeout(muteSyncTimerRef.current);
+      muteSyncTimerRef.current = null;
+    }
+    setPendingHardwareMute(null);
+  }, []);
+
+  const setHardwareMuteOptimistic = useCallback((nextMuted: boolean) => {
+    setPendingHardwareMute(nextMuted);
+    if (muteSyncTimerRef.current !== null) {
+      clearTimeout(muteSyncTimerRef.current);
+    }
+    muteSyncTimerRef.current = setTimeout(() => {
+      muteSyncTimerRef.current = null;
+      setPendingHardwareMute(null);
+    }, 12000);
+  }, []);
+
+  const applyMute = useCallback(
+    (nextMuted: boolean) => {
+      if (virtualEspEnabled) {
+        setMuted(nextMuted);
+        return;
+      }
+      setHardwareMuteOptimistic(nextMuted);
+      sendImmediateAction({
+        command: { action: nextMuted ? "mute" : "unmute" },
+      });
+    },
+    [virtualEspEnabled, setHardwareMuteOptimistic, sendImmediateAction]
+  );
 
   return (
     <div className="min-h-screen bg-white text-slate-900">
@@ -283,12 +442,27 @@ export default function DashboardClient() {
       <header className="border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-600 to-cyan-500 font-bold text-white shadow-sm">
-              D
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200/80 bg-[#FAF8F2] p-1 shadow-xs">
+              <img
+                src="/doris-logo.png"
+                alt="Logo DORIS"
+                width={36}
+                height={36}
+                className="h-9 w-9 object-contain"
+              />
             </div>
             <div>
-              <h1 className="text-base font-bold tracking-wide text-slate-900">
-                DORIS · Interactive 3D Demo &amp; Unified API
+              <h1 className="flex items-center gap-2 text-base font-bold tracking-wide text-[#0D1A38]">
+                <img
+                  src="/doris-wordmark.png"
+                  alt="DORIS"
+                  width={77}
+                  height={18}
+                  className="h-[18px] w-auto object-contain"
+                />
+                <span className="font-semibold text-slate-500">
+                  · Interactive 3D Demo &amp; Unified API
+                </span>
               </h1>
               <p className="text-xs text-slate-500">
                 Click trực tiếp vào từng thành phần 3D để chỉnh thông số thế giới thực
@@ -301,7 +475,12 @@ export default function DashboardClient() {
             <div className="flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => patchDemoState({ data_source: "demo" })}
+                onClick={() => {
+                  setState((prev) => ({ ...prev, data_source: "demo" }));
+                  if (!virtualEspEnabled) {
+                    sendImmediateAction({ data_source: "demo" });
+                  }
+                }}
                 className={`rounded-md px-3 py-1.5 font-medium transition ${
                   dataSource === "demo"
                     ? "bg-white text-slate-900 shadow-xs"
@@ -312,7 +491,14 @@ export default function DashboardClient() {
               </button>
               <button
                 type="button"
-                onClick={() => patchDemoState({ data_source: "live" })}
+                onClick={() => {
+                  setState((prev) => ({ ...prev, data_source: "live" }));
+                  if (virtualEspEnabled) {
+                    void fetchLivePreviewOnly();
+                  } else {
+                    sendImmediateAction({ data_source: "live" });
+                  }
+                }}
                 className={`rounded-md px-3 py-1.5 font-medium transition ${
                   dataSource === "live"
                     ? "bg-emerald-600 text-white"
@@ -326,7 +512,16 @@ export default function DashboardClient() {
             {/* Virtual ESP32 Toggle */}
             <button
               type="button"
-              onClick={() => setVirtualEspEnabled((v) => !v)}
+              onClick={() => {
+                if (debounceTimerRef.current !== null) {
+                  clearTimeout(debounceTimerRef.current);
+                  debounceTimerRef.current = null;
+                }
+                pendingPayloadRef.current = null;
+                mutationSeqRef.current += 1;
+                clearPendingHardwareMute();
+                setVirtualEspEnabled((v) => !v);
+              }}
               className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
                 virtualEspEnabled
                   ? "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
@@ -335,6 +530,30 @@ export default function DashboardClient() {
             >
               <Cpu className="h-3.5 w-3.5" />
               ESP32 Ảo: {virtualEspEnabled ? "BẬT" : "TẮT"}
+            </button>
+
+            {/* Mute / Unmute Audio Toggle */}
+            <button
+              type="button"
+              aria-pressed={effectiveMuted}
+              title={
+                effectiveMuted
+                  ? "Âm thanh đang tắt — bấm để bật lại loa & còi"
+                  : "Bấm để tắt âm thanh loa & còi"
+              }
+              onClick={() => applyMute(!effectiveMuted)}
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                effectiveMuted
+                  ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+              }`}
+            >
+              {effectiveMuted ? (
+                <VolumeX className="h-3.5 w-3.5 text-amber-600" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 text-sky-600" />
+              )}
+              {effectiveMuted ? "Âm thanh: TẮT" : "Âm thanh: BẬT"}
             </button>
 
             {/* Hardware Online Badge */}
@@ -347,7 +566,7 @@ export default function DashboardClient() {
                     : "border-slate-200 bg-slate-100 text-slate-500"
               }`}
             >
-              {state?.device_online ? (
+              {isRealHardwareOnline || virtualEspEnabled ? (
                 <Wifi className="h-3.5 w-3.5" />
               ) : (
                 <WifiOff className="h-3.5 w-3.5" />
@@ -372,11 +591,17 @@ export default function DashboardClient() {
               <span
                 className={`rounded-full border px-3 py-1 text-xs font-semibold ${badge.color}`}
               >
-                {tel?.sensor_fault ? "Lỗi cảm biến" : badge.title}
+                {badge.title}
               </span>
-              <span className="text-xs text-slate-600">
-                {tel?.sensor_fault
-                  ? "Trắng nháy chậm — Mất tín hiệu / lỗi đầu dò"
+              <span
+                className={
+                  effectiveMuted
+                    ? "text-xs font-medium text-amber-700"
+                    : "text-xs text-slate-600"
+                }
+              >
+                {effectiveMuted
+                  ? "Đang tắt tiếng (Loa & còi im lặng)"
                   : badge.voice}
               </span>
             </div>
@@ -403,7 +628,6 @@ export default function DashboardClient() {
               tideM={activeEnv.tide_m}
               sensorWet={effectiveTestMode ? vs.sensor_wet : Boolean(tel?.real_sensor_wet)}
               powerOutage={Boolean(tel?.power_outage ?? vs.power_loss)}
-              sensorFault={Boolean(tel?.sensor_fault ?? vs.sensor_fault)}
               alertLevel={currentLevel}
               lampDocked={tel?.lamp_docked ?? true}
               selectedPart={selectedPart}
@@ -411,7 +635,7 @@ export default function DashboardClient() {
             />
           </div>
 
-          {/* 6 Quick Presets */}
+          {/* 5 Quick Presets */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2.5">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-600">
@@ -422,7 +646,16 @@ export default function DashboardClient() {
                 onClick={() => {
                   setMopActive(false);
                   setMuted(false);
-                  patchDemoState({ reset: true });
+                  clearPendingHardwareMute();
+                  setVirtualLogs([]);
+                  lastVirtualLevelRef.current = 0;
+                  setState((prev) => ({
+                    ...createLocalDefaultState(),
+                    live_preview: prev.live_preview,
+                  }));
+                  if (!virtualEspEnabled) {
+                    sendImmediateAction({ reset: true });
+                  }
                 }}
                 className="flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
               >
@@ -437,7 +670,22 @@ export default function DashboardClient() {
                   title={preset.description}
                   onClick={() => {
                     setMopActive(Boolean(preset.activate_mop));
-                    patchDemoState({ preset_id: preset.id });
+                    setState((prev) => ({
+                      data_source: "demo",
+                      demo_env: {
+                        ...preset.demo_env,
+                        timestamp: Math.floor(Date.now() / 1000),
+                      },
+                      virtual_sensor: { ...preset.virtual_sensor },
+                      pending_commands: prev?.pending_commands ?? [],
+                      telemetry: prev?.telemetry ?? null,
+                      event_log: prev?.event_log ?? [],
+                      device_online: prev?.device_online,
+                      live_preview: prev?.live_preview,
+                    }));
+                    if (!virtualEspEnabled) {
+                      sendImmediateAction({ preset_id: preset.id });
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50"
                 >
@@ -556,7 +804,7 @@ export default function DashboardClient() {
                         <button
                           key={trend}
                           type="button"
-                          onClick={() => updateEnv({ tide_trend: trend })}
+                          onClick={() => updateEnv({ tide_trend: trend }, true)}
                           className={`rounded-lg border py-2 font-medium ${
                             activeEnv.tide_trend === trend
                               ? "border-sky-500 bg-sky-50 text-sky-700"
@@ -581,10 +829,13 @@ export default function DashboardClient() {
                     <button
                       type="button"
                       onClick={() =>
-                        updateSensor({
-                          sensor_wet: !vs.sensor_wet,
-                          wet_duration_s: !vs.sensor_wet ? 45 : 0,
-                        })
+                        updateSensor(
+                          {
+                            sensor_wet: !vs.sensor_wet,
+                            wet_duration_s: !vs.sensor_wet ? 45 : 0,
+                          },
+                          true
+                        )
                       }
                       className={`rounded-md px-3 py-1 font-semibold ${
                         vs.sensor_wet
@@ -617,22 +868,6 @@ export default function DashboardClient() {
                       className="w-full accent-orange-500"
                     />
                   </label>
-                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
-                    <span>Giả lập lỗi cảm biến</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateSensor({ sensor_fault: !vs.sensor_fault })
-                      }
-                      className={`rounded-md px-3 py-1 font-semibold ${
-                        vs.sensor_fault
-                          ? "bg-red-500 text-white"
-                          : "bg-slate-200 text-slate-700"
-                      }`}
-                    >
-                      {vs.sensor_fault ? "ĐANG LỖI" : "BÌNH THƯỜNG"}
-                    </button>
-                  </div>
                   <div className="space-y-1.5 text-xs text-slate-700">
                     <span>Hệ số tua nhanh (time_scale)</span>
                     <div className="grid grid-cols-3 gap-2">
@@ -640,7 +875,7 @@ export default function DashboardClient() {
                         <button
                           key={scale}
                           type="button"
-                          onClick={() => updateSensor({ time_scale: scale })}
+                          onClick={() => updateSensor({ time_scale: scale }, true)}
                           className={`rounded-lg border py-1.5 font-mono font-semibold ${
                             vs.time_scale === scale
                               ? "border-sky-500 bg-sky-50 text-sky-700"
@@ -665,7 +900,7 @@ export default function DashboardClient() {
                     <button
                       type="button"
                       onClick={() =>
-                        updateSensor({ power_loss: !vs.power_loss })
+                        updateSensor({ power_loss: !vs.power_loss }, true)
                       }
                       className={`rounded-md px-3 py-1.5 font-semibold ${
                         vs.power_loss
@@ -698,7 +933,7 @@ export default function DashboardClient() {
                         if (virtualEspEnabled) {
                           setEspTestMode((v) => !v);
                         } else {
-                          patchDemoState({ command: { action: "test" } });
+                          sendImmediateAction({ command: { action: "test" } });
                         }
                       }}
                       className={`rounded-md px-3 py-1 font-semibold ${
@@ -713,32 +948,33 @@ export default function DashboardClient() {
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <button
                       type="button"
-                      onClick={() => {
-                        setMuted((m) => !m);
-                        patchDemoState({
-                          command: { action: muted ? "unmute" : "mute" },
-                        });
-                      }}
-                      className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white py-2 text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+                      onClick={() => applyMute(!effectiveMuted)}
+                      className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 ${
+                        effectiveMuted
+                          ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          : "border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50"
+                      }`}
                     >
-                      {muted ? (
+                      {effectiveMuted ? (
                         <VolumeX className="h-3.5 w-3.5 text-amber-600" />
                       ) : (
                         <Volume2 className="h-3.5 w-3.5 text-sky-600" />
                       )}
-                      {muted ? "Bật lại tiếng" : "Tắt tiếng"}
+                      {effectiveMuted ? "Bật lại tiếng" : "Tắt tiếng"}
                     </button>
                     <button
                       type="button"
                       onClick={() => {
                         const nextMop = !mopActive;
                         setMopActive(nextMop);
-                        patchDemoState({
-                          command: {
-                            action: "mop_mode",
-                            duration_min: nextMop ? 15 : 0,
-                          },
-                        });
+                        if (!virtualEspEnabled) {
+                          sendImmediateAction({
+                            command: {
+                              action: "mop_mode",
+                              duration_min: nextMop ? 15 : 0,
+                            },
+                          });
+                        }
                       }}
                       className={`flex items-center justify-center gap-1.5 rounded-lg border py-2 ${
                         mopActive
@@ -751,9 +987,14 @@ export default function DashboardClient() {
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        patchDemoState({ command: { action: "false_alarm" } })
-                      }
+                      onClick={() => {
+                        if (virtualEspEnabled) {
+                          setMuted(true);
+                        } else {
+                          setHardwareMuteOptimistic(true);
+                          sendImmediateAction({ command: { action: "false_alarm" } });
+                        }
+                      }}
                       className="flex items-center justify-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/60 py-2 text-amber-800 hover:border-amber-300"
                     >
                       <AlertTriangle className="h-3.5 w-3.5" />
@@ -761,9 +1002,11 @@ export default function DashboardClient() {
                     </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        patchDemoState({ command: { action: "reset_ai" } })
-                      }
+                      onClick={() => {
+                        if (!virtualEspEnabled) {
+                          sendImmediateAction({ command: { action: "reset_ai" } });
+                        }
+                      }}
                       className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white py-2 text-slate-700 hover:border-slate-300 hover:bg-slate-50"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -792,6 +1035,14 @@ export default function DashboardClient() {
                   <span className="text-right font-medium text-slate-800">
                     {tel?.lamp_docked === false ? "Đang bật rời" : "Gắn trên trạm"}
                   </span>
+                  <span>Âm thanh cảnh báo:</span>
+                  <span
+                    className={`text-right font-medium ${
+                      effectiveMuted ? "text-amber-700" : "text-emerald-700"
+                    }`}
+                  >
+                    {effectiveMuted ? "Đang tắt tiếng" : "Đang bật"}
+                  </span>
                 </div>
               </div>
             </div>
@@ -804,7 +1055,7 @@ export default function DashboardClient() {
                   GET /api/device/env
                 </div>
                 <pre className="max-h-48 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 font-mono text-slate-700">
-                  {JSON.stringify(lastEnvJson, null, 2)}
+                  {JSON.stringify(envPreview, null, 2)}
                 </pre>
               </div>
               <div>
@@ -820,13 +1071,13 @@ export default function DashboardClient() {
 
           {activeTab === "logs" && (
             <div className="max-h-[380px] space-y-2 overflow-auto text-xs">
-              {(state?.event_log ?? []).length === 0 ? (
+              {visibleLogs.length === 0 ? (
                 <div className="flex items-center gap-2 text-slate-500">
                   <AlertTriangle className="h-4 w-4" /> Chưa có sự kiện chuyển
                   mức nào.
                 </div>
               ) : (
-                state?.event_log.map((item) => (
+                visibleLogs.map((item) => (
                   <div
                     key={item.id}
                     className="rounded-lg border border-slate-200 bg-slate-50 p-2.5"

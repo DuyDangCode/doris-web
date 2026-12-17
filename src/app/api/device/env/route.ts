@@ -29,7 +29,9 @@ export async function GET(req: NextRequest) {
     Date.now() - (state.telemetry.updated_at ?? 0) < 15_000;
 
   const pendingCommands =
-    isVirtual && realHardwareOnline ? [] : await consumePendingCommands();
+    state.pending_commands.length === 0 || (isVirtual && realHardwareOnline)
+      ? []
+      : await consumePendingCommands();
 
   const environment =
     state.data_source === "live"

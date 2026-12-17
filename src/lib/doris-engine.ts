@@ -34,7 +34,6 @@ export interface EvaluateInput {
   real_sensor_wet: boolean;
   real_wet_duration_s: number;
   real_power_outage: boolean;
-  real_sensor_fault: boolean;
   mop_active: boolean;
   muted: boolean;
   lamp_docked: boolean;
@@ -62,17 +61,10 @@ export function evaluateDorisState(input: EvaluateInput): DeviceTelemetry {
     ? input.virtual_sensor.power_loss
     : input.real_power_outage;
 
-  const sensorFault = input.test_mode
-    ? input.virtual_sensor.sensor_fault
-    : input.real_sensor_fault;
-
   let alertLevel: AlertLevel = 0;
   let reason = "Môi trường an toàn, đèn ngủ vàng ấm";
 
-  if (sensorFault) {
-    alertLevel = 0;
-    reason = "Lỗi cảm biến — Trắng nháy chậm (không báo an toàn)";
-  } else if (sensorWet && wetDuration >= 600) {
+  if (sensorWet && wetDuration >= 600) {
     alertLevel = 3;
     reason = "Nước dâng (ướt >= 10 phút) — Đỏ nháy + còi hú";
   } else if (sensorWet && wetDuration >= 30) {
@@ -94,9 +86,8 @@ export function evaluateDorisState(input: EvaluateInput): DeviceTelemetry {
     ai_flood_prob: aiProb,
     test_mode: input.test_mode,
     power_outage: powerOutage,
-    sensor_fault: sensorFault,
     mop_active: input.mop_active,
-    muted: alertLevel === 3 ? false : input.muted,
+    muted: input.muted,
     lamp_docked: powerOutage || alertLevel === 3 ? false : input.lamp_docked,
     battery_pct: input.battery_pct,
     real_sensor_wet: input.real_sensor_wet,
